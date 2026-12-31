@@ -15,6 +15,9 @@ import bpy, json, os, sys, traceback
 from pathlib import Path
 from bpy.app.handlers import persistent
 
+sys.path.insert(0, str(Path(__file__).resolve().parent if '__file__' in globals() else Path.cwd()))
+from legacy_blend import LegacyBlend  # noqa: E402
+
 args = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
 FORCE = '--force' in args
 ONLY = [args[i + 1] for i, a in enumerate(args) if a == '--only']
@@ -144,6 +147,119 @@ def point_libraries_at_copies(dest):
                 lib.filepath = new
 
 
+# --- 2b. Data that only the saved UI kept alive, and NLA dropped by the proxy conversion -------------
+def keep_ui_only_data():
+    """Texts (copy_butterflies.py, scene notes) and annotations are used only by editors in the saved UI.
+    convert.py loads without UI, so they would drop to zero users and not be saved."""
+    for coll in (bpy.data.texts, getattr(bpy.data, 'annotations', [])):
+        for idb in coll:
+            if idb.library is None and not idb.use_fake_user:
+                idb.use_fake_user = True
+                log('keep', type(idb).__name__, idb.name, 'kept with a fake user (only the UI used it)')
+    for t in bpy.data.texts:
+        if t.library is None and t.filepath and not Path(bpy.path.abspath(t.filepath)).exists():
+            log('keep', 'Text', t.name, 'external file', t.filepath, 'is gone; kept as an internal text')
+            t.filepath = ''
+
+
+def _signature(tracks):
+    return [(t['mute'], [((s['action'] or (None,))[0], round(s['start'], 1)) for s in t['strips']]) for t in tracks]
+
+
+def _current(ad):
+    # Library tracks that restore_nla muted on an override are not part of the authored set-up.
+    return [dict(mute=t.mute, strips=[dict(action=(s.action.name,) if s.action else None, start=s.frame_start)
+                                      for s in t.strips]) for t in ad.nla_tracks
+            if not (t.mute and t.is_override_data and t.id_data.override_library)] if ad else []
+
+
+def _slot(owner, action):
+    if action is not None and getattr(owner, 'action_slot', 1) is None and getattr(action, 'slots', None):
+        owner.action_slot = next((sl for sl in action.slots if sl.target_id_type == 'OBJECT'), action.slots[0])
+
+
+def restore_nla(path, rel, dry=False):
+    """Rebuild rigs' NLA tracks and active actions from the legacy source where conversion changed them.
+    Runs on the reopened copy: overrides converted from proxies don't record their NLA edits, so the
+    library's tracks come back on reload. Returns the names of objects that differed."""
+    try:
+        legacy = LegacyBlend(str(path)).object_nla()
+    except ValueError:
+        return []
+    appended, differed = {}, []
+
+    def action(ref):
+        if not ref:
+            return None
+        name, lib = ref
+        if lib:
+            for a in bpy.data.actions:
+                if a.name == name and a.library and Path(a.library.filepath.replace('\\', '/')).name == Path(lib).name:
+                    return a
+            log('nla', rel, 'linked action', name, 'from', lib, 'not found')
+            return None
+        a = bpy.data.actions.get((name, None)) or appended.get(name)
+        if a is None:
+            with bpy.data.libraries.load(str(path), link=False) as (src, dst):
+                dst.actions = [name] if name in src.actions else []
+            if dst.actions and dst.actions[0]:
+                a = appended[name] = dst.actions[0]
+                log('nla', rel, 'local action', name, 'dropped on load, appended from source as', a.name)
+        return a
+
+    for name, want in legacy.items():
+        ob = bpy.data.objects.get((name, None))
+        if ob is None or not want['tracks'] and not want['action']:
+            continue
+        ad = ob.animation_data or ob.animation_data_create()
+        changed = []
+        if dry:
+            cur = ad.action.name if ad.action else None
+            if _signature(want['tracks']) != _signature(_current(ad)) or (want['action'] and cur != want['action'][0]):
+                differed.append(name)
+            continue
+        if _signature(want['tracks']) != _signature(_current(ad)):
+            for t in list(ad.nla_tracks):
+                if ob.override_library and t.is_override_data:
+                    t.mute = True          # tracks inherited from the library can only be muted
+                else:
+                    ad.nla_tracks.remove(t)
+            for wt in want['tracks']:
+                t = ad.nla_tracks.new()
+                t.name = wt['name']
+                for ws in wt['strips']:
+                    act = action(ws['action'])
+                    if act is None:
+                        continue
+                    st = t.strips.new(ws['name'] or act.name, int(ws['start']), act)
+                    _slot(st, act)
+                    st.use_sync_length = False
+                    st.action_frame_start, st.action_frame_end = ws['actstart'], ws['actend']
+                    st.scale, st.repeat = ws['scale'], ws['repeat']
+                    st.frame_start, st.frame_end = ws['start'], ws['end']
+                    st.blend_in, st.blend_out = ws['blendin'], ws['blendout']
+                    st.blend_type, st.use_reverse, st.mute = ws['blend'], ws['reverse'], ws['mute']
+                    try:
+                        st.extrapolation = ws['extend']
+                    except Exception:
+                        pass
+                    if ws['use_influence']:
+                        st.use_animated_influence, st.influence = True, ws['influence']
+                t.mute = wt['mute']
+            changed.append('%d tracks' % len(want['tracks']))
+        cur = ad.action.name if ad.action else None
+        if want['action'] and cur != want['action'][0]:
+            act = action(want['action'])
+            if act is not None:
+                ad.action = act
+                _slot(ad, act)
+                changed.append('active action ' + act.name)
+        if changed:
+            log('nla', rel, name, 'override' if ob.override_library else 'local', 'restored from source:', ', '.join(changed))
+            differed.append(name)
+    return differed
+
+
 # --- 3. Convert, reopen, audit ----------------------------------------------------------------------
 def audit():
     paths = sorted({p for p in bpy.utils.blend_paths(absolute=True, packed=False, local=True) if p})
@@ -178,6 +294,7 @@ for folder in FOLDERS:
         try:
             bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
             migrate(rel)
+            keep_ui_only_data()
             before = (len(bpy.data.scenes), len(bpy.data.objects))
             bpy.ops.wm.save_as_mainfile(filepath=str(dest), compress=True, relative_remap=True)
             # relative_remap pointed libraries back at the sources; aim them at the converted copies.
@@ -198,8 +315,12 @@ for folder in FOLDERS:
                         log('override', line.strip())
                     log('override', 'hierarchy repaired on load, re-saving', rel)
                     bpy.ops.wm.save_mainfile(compress=True)
+            if restore_nla(path, rel):
+                bpy.ops.wm.save_mainfile(compress=True)
+                bpy.ops.wm.open_mainfile(filepath=str(dest), load_ui=False, use_scripts=False)
             r = audit()
             r['resaves'] = attempt
+            r['nla_differs_from_source'] = restore_nla(path, rel, dry=True)
             r['counts_match'] = before == (r['scenes'], r['objects'])
             report[rel] = r
             print('==== AUDIT', rel, json.dumps(r), flush=True)

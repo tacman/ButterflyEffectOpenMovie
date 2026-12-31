@@ -35,6 +35,8 @@ Counts are from one full run over all 12 files. **Source** means the message app
 | 17 | `WARNING ID name 'LIlib' … is found more than once` / `ID has been renamed to 'LIlib.004'` | 8 | station-133/135 (source) | **Legacy data**: several library datablocks share the name `lib`. | Harmless. Renamed automatically, and the paths are unaffected. |
 | 18 | Cache folders `Metro/cache_ocean`, `blendcache_station-13x/` | 2 per station file | station-133/135 | Default **bake folders**. The ocean modifiers are not cached (computed live), and the particle systems are static hair. | Not needed. Listed as `unused_cache_dirs` in `audit.json`, not as missing. |
 | 19 | `Error: Not freed memory blocks: 424, total unfreed memory 0.13 MB` | 1 | end of run | Blender's leak report at exit in background mode. | Harmless. |
+| 20 | *(no message: texts and annotations missing from the copies, including `copy_butterflies.py`)* | 10 texts, 14 annotations | station-133/135, papillon, gecko files | **Load option.** Loading without UI (`load_ui=False`) drops datablocks whose only users were saved editors: the author's notes, `Scenes.txt`, the butterfly-cloud script and viewport annotations. | **Fixed**: given a fake user before saving (`MIGRATE keep`). Two texts pointed at external files on `Z:/`; their file path is cleared so they stay internal texts instead of showing as missing. |
+| 21 | *(no message: butterflies flap in place / wrong action in S04, S07, S18; gecko S2 and S11 idle)* | 11 objects | station-133/135, butterfly-silouhette-04 | **Proxy→override conversion.** The NLA tracks and active actions the author set on proxies are kept at conversion, but after save and reload the overrides fall back to the library's own tracks. One local action used only by a proxy was dropped. | **Fixed**: after the clean reopen, `convert.py` reads the source NLA with `legacy_blend.py` (a pure-Python 2.7x `.blend` reader), mutes the library tracks, rebuilds the author's tracks and strips (same frames, scale, repeat, blend, extrapolation, influence) with an action slot, and re-saves (`MIGRATE nla`). A dry-run compare is stored as `nla_differs_from_source` in `audit.json`: empty for all 12 files. |
 
 ## Test renders (fresh process, Metal GPU, 25% resolution, 16 samples, written outside the repo)
 
@@ -68,3 +70,41 @@ repository.
   and `Metro/Hole/*` (station-133 only).
 - **Render cost**: the station scenes are Cycles at 1280×720. Final quality needs far more than the 16 test samples,
   so the full render should run in the background, shot by shot, into `Final/`.
+
+## Baku readiness
+
+Tested on 2026-12-31 against the converted copies, one Baku session per file, rendering the same scene and frame as the
+stock test above.
+
+**Baku 0.7.5** (`/Users/tac/sites/rph/var/blender-study/baku`):
+
+| Works | Blocked |
+|---|---|
+| `papillon11` and `butterfly-silouhette-04` open, validate and render on GPU (first frame 92 s cold, then 0.23 s warm). | All five gecko files: `Cannot copy scene 'Scene' rigid body`. The scene has an empty RigidBodyWorld (no collection, no objects). Removing it in `convert.py` would unblock them. |
+| `montage-t07` opens (EEVEE, sequencer). | metro-tracking and both station files: static hair particle systems (`Station Sol.002`, `Plane-Stones`) are refused. |
+| | `credits-montage`: `Start` fails with `reload_digest_mismatch` at `Scene.customdata_mask.vmask` (scene `End`), and `End` is refused with "The scene has no camera" although it is a sequencer-only scene. |
+
+**Baku dev** (`baku-dev`, `ba 0.7.5 (443e6aa-dirty)`, Blood 0.0.26):
+
+- All 12 files open. Hair and the empty rigid body world no longer block.
+- **Skinned characters don't render.** The butterfly and gecko meshes are dropped with "unsupported modifier 'Armature': unsupported armature settings (e.g. bone envelopes)", "ambiguous rig names" or "saved pose is stale". This is the main blocker for the film.
+- Unsupported modifiers: Shrinkwrap (301 warnings), Mirror ("unsupported mirror owner"), Bevel.
+- Unsupported compositor nodes: Vector Blur, Movie Distortion, Movie Clip, Mask.
+- External textures render magenta (the open textures issue).
+- `montage-t07` renders a default cube instead of the sequencer. `credits-montage` stops with "expected an active camera".
+- No way to choose the active scene: `script.run` is gone and `render.frame`'s `scene` is only a guard. Multi-scene files (station-135 has 17 scenes) render whichever scene was saved active. A one-scene copy of S07 renders, but the camera framing is wrong: Camera S7 uses Copy Location and Track To constraints that target the override armature `Butterfly Armature_proxy`, which dev doesn't seem to evaluate like stock.
+
+**Python to port to Blood**: one script. `copy_butterflies.py` (166 lines, in both station files) built the S08
+butterfly cloud with `bpy.ops` (group instances, proxies, follow-path curves). Its result is already saved in the files
+(S08 has 18 path curves), so it is only needed to rebuild the cloud. The other texts are notes. All 46 scripted drivers
+in station-135 (5 to 8 in the other files) are simple expressions, and `convert.py` runs on stock Blender only.
+
+### Upstream issues worth filing (drafts, not posted)
+
+1. **Sequencer-only scenes need a camera** (0.7.5 and dev). `credits-montage.blend` scene `End` has only strips. Stock Blender renders it. Baku refuses it ("no camera" / "expected an active camera").
+2. **`reload_digest_mismatch` at `Scene.customdata_mask.vmask`** (0.7.5) on a two-scene file, after rendering the first scene.
+3. **Empty RigidBodyWorld blocks scene copy** (0.7.5): `Cannot copy scene 'Scene' rigid body` when the world has no collection.
+4. **Armature modifier unsupported for envelope / multi-rig setups** (dev). Characters vanish instead of rendering in rest pose, with only a warning.
+5. **Constraints that target a library-override armature** (dev): camera framing differs from stock.
+6. **Sequencer scenes render the 3D view** (dev): `montage-t07` gives a default cube.
+7. **No active-scene selection** (dev): there is no replacement for 0.7.5's `script.run` scene switch.
